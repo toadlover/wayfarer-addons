@@ -150,6 +150,7 @@ function createRuntime(WFMM) {
       typeStatusRangeStart: "",      // "YYYY-MM-DD"
       typeStatusRangeEnd: "",        // "YYYY-MM-DD"
       timelineAreaProvinceOnly: false, // filter Timeline Area dropdown to province/state level
+      hiddenStates: new Set(),        // City + State mode: states hidden from the area bars
       areaBarScale: "balanced",       // "balanced" (log) or "proportional" (linear)
       settingsTab: "type-status",
       settingsHidden: false,
@@ -163,6 +164,7 @@ function createRuntime(WFMM) {
       Object.assign(plotState, savedPlotState);
       plotState.selectedStatuses = new Set(savedPlotState.selectedStatuses);
       plotState.selectedTypes = new Set(savedPlotState.selectedTypes);
+      plotState.hiddenStates = new Set(savedPlotState.hiddenStates || []);
       plotState.visibleChartScopes = savedPlotState.visibleChartScopes && new Set(savedPlotState.visibleChartScopes);
       plotState._chartScopeOptionKeys = savedPlotState._chartScopeOptionKeys && new Set(savedPlotState._chartScopeOptionKeys);
     }
@@ -209,7 +211,11 @@ function createRuntime(WFMM) {
         };
         for (const key of Object.keys(plotState)) {
           if (!(key in value)) continue;
-          if (key === "selectedTypes" || key === "selectedStatuses") {
+          if (key === "hiddenStates") {
+            if (Array.isArray(value[key])) {
+              plotState[key] = new Set(value[key].filter(item => typeof item === "string" && item.length < 200).slice(0, 500));
+            }
+          } else if (key === "selectedTypes" || key === "selectedStatuses") {
             const allowed = key === "selectedTypes" ? PLOT_TYPE_OPTIONS : PLOT_STATUS_TYPES;
             if (Array.isArray(value[key])) plotState[key] = new Set(value[key].filter(item => allowed.includes(item)));
           } else if (enums[key]) {
@@ -232,7 +238,7 @@ function createRuntime(WFMM) {
       const save = () => {
         preferencesTimer = 0;
         try {
-          const state = { ...plotState, selectedTypes: [...plotState.selectedTypes], selectedStatuses: [...plotState.selectedStatuses] };
+          const state = { ...plotState, selectedTypes: [...plotState.selectedTypes], selectedStatuses: [...plotState.selectedStatuses], hiddenStates: [...plotState.hiddenStates] };
           delete state.visibleChartScopes;
           delete state._chartScopeOptionKeys;
           localStorage.setItem("wfns_profile_preferences_v1", JSON.stringify({ version: 1, state }));
@@ -1773,6 +1779,33 @@ function createRuntime(WFMM) {
         });
         row.appendChild(barScaleBlock);
 
+        // City + State only: choose which states appear in the area bars.
+        const statesBlock = makeControlBlock();
+        statesBlock.hidden = plotState.aggregationMode !== "cityState";
+        statesBlock.appendChild(makeControlLabel("States Shown"));
+        const stateButtons = document.createElement("div");
+        stateButtons.style.cssText = "display:flex; gap:6px; margin-bottom:6px;";
+        [["wfns-states-all", "All"], ["wfns-states-none", "None"]].forEach(([id, text]) => {
+          const button = document.createElement("button");
+          button.type = "button"; button.id = id; button.textContent = text;
+          button.style.cssText = "font-size:10px; padding:3px 7px; width:auto;";
+          stateButtons.appendChild(button);
+        });
+        statesBlock.appendChild(stateButtons);
+        const stateList = document.createElement("div");
+        stateList.style.cssText = "max-height:170px; overflow-y:auto;";
+        getStateCounts(nominations || []).forEach(([state, count]) => {
+          const label = document.createElement("label");
+          label.style.cssText = "display:block; margin-bottom:3px; cursor:pointer;";
+          const input = document.createElement("input");
+          input.type = "checkbox"; input.dataset.state = state;
+          input.checked = !plotState.hiddenStates.has(state);
+          label.append(input, document.createTextNode(`${state} (${count.toLocaleString()})`));
+          stateList.appendChild(label);
+        });
+        statesBlock.appendChild(stateList);
+        row.appendChild(statesBlock);
+
         // OSM cache block
         const osmBlock = makeControlBlock();
         osmBlock.appendChild(makeControlLabel("OSM Cache"));
@@ -2215,6 +2248,24 @@ function createRuntime(WFMM) {
       }
 
       // maxBarsSelect listener — query from DOM since it's built inside a closure
+      const syncStateChecks = () => controls.querySelectorAll("input[data-state]").forEach(input => {
+        input.checked = !plotState.hiddenStates.has(input.dataset.state);
+      });
+      controls.querySelectorAll("input[data-state]").forEach(input => {
+        input.addEventListener("change", e => {
+          const state = e.target.dataset.state;
+          if (e.target.checked) plotState.hiddenStates.delete(state); else plotState.hiddenStates.add(state);
+          renderPlots();
+        });
+      });
+      controls.querySelector("#wfns-states-all")?.addEventListener("click", () => {
+        plotState.hiddenStates.clear(); syncStateChecks(); renderPlots();
+      });
+      controls.querySelector("#wfns-states-none")?.addEventListener("click", () => {
+        getStateCounts(nominations || []).forEach(([state]) => plotState.hiddenStates.add(state));
+        syncStateChecks(); renderPlots();
+      });
+
       controls.querySelectorAll('input[name="wfns-bar-scale"]').forEach(input => {
         input.addEventListener("change", (e) => {
           if (!e.target.checked) return;
@@ -2417,6 +2468,25 @@ function createRuntime(WFMM) {
       return (plotState.timelineAreaProvinceOnly ? getProvinceLevelLabel(area) : area) === filter;
     }
 
+    function getNominationState(nomination) {
+      return nomination.state || "Unknown State";
+    }
+
+    // Only City + State mode filters by state; other modes ignore the hidden set.
+    function passesStateFilter(nomination) {
+      return plotState.aggregationMode !== "cityState" || !plotState.hiddenStates.has(getNominationState(nomination));
+    }
+
+    function getStateCounts(list) {
+      const counts = new Map();
+      for (const nomination of list) {
+        if (!nomination) continue;
+        const state = getNominationState(nomination);
+        counts.set(state, (counts.get(state) || 0) + 1);
+      }
+      return [...counts].sort((a, b) => a[0].localeCompare(b[0]));
+    }
+
     function nominationMatchesSelectedType(nomination, selectedType) {
       return nomination.type === selectedType;
     }
@@ -2449,6 +2519,7 @@ function createRuntime(WFMM) {
         if (!nomination) return;
 
         if (!nominationMatchesChartScope(nomination, chartScope)) return;
+        if (!passesStateFilter(nomination)) return;
 
         // Apply type/status shared date range
         if (tsRangeStart && tsRangeEnd) {
